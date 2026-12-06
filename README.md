@@ -26,10 +26,14 @@ flowchart LR
     A[Raw delay files<br/>2023 to 2026] --> B[Clean and combine]
     B --> C[Build inputs<br/>station, cause, time,<br/>recent incidents]
     C --> D[Split by date<br/>70% train / 15% check / 15% test]
-    D --> E1[Random Search<br/>25 tries]
-    D --> E2[Bayesian Optimization<br/>25 tries]
-    E1 --> F[Best settings]
+    D --> E1[KerasTuner<br/>Random Search]
+    D --> E2[KerasTuner<br/>Bayesian]
+    D --> E3[Optuna<br/>Grid Search]
+    D --> E4[Optuna<br/>TPE]
+    E1 --> F[Best settings<br/>on check set]
     E2 --> F
+    E3 --> F
+    E4 --> F
     F --> G[Final model<br/>optimizer and<br/>regularization tests]
     G --> H[Compare with<br/>simpler models]
     H --> I[Explain with<br/>SHAP and LIME]
@@ -114,8 +118,8 @@ flowchart LR
 | Best model on test (PR-AUC) | 0.1526 | **0.1550** |
 | Average score of all 25 tries | 0.1447 | **0.1727** |
 | Tries to reach 99% of its best | 23 | **15** |
-| Total tuning time | **22.6 min** | 38.6 min |
-| Average time per try | **53.6 s** | 91.1 s |
+| Total tuning time | **19.7 min** | 37.9 min |
+| Average time per try | **46.9 s** | 89.2 s |
 
 *Times measured on an NVIDIA RTX 3060 GPU.*
 
@@ -141,7 +145,28 @@ flowchart LR
 - Both methods agree on the key choices: Adam, one hidden layer, batch size 128, the largest embedding size
 - The gain is small (about 0.002), which suggests the inputs, not the settings, limit the score
 
-**Why not grid search?** With 8 settings and 3 to 6 values each, a full grid would need thousands of runs. Random and Bayesian search cover the same space in 25 tries.
+**Cross-check with Optuna**
+- To check that the results are not tied to one tool, we repeated the search with Optuna, a second tuning library
+  - **Optuna Grid Search:** every combination of optimizer (3) x learning rate (3) x batch size (3) = 27 tries, other settings fixed at middle values
+  - **Optuna TPE:** a different Bayesian method, same search space and 25 tries as KerasTuner
+
+| Method | Best check score | Best model on test | Average try | Total time |
+|---|---|---|---|---|
+| KerasTuner Random Search | 0.1919 | 0.1526 | 0.1447 | 19.7 min |
+| KerasTuner Bayesian | **0.1936** | 0.1550 | **0.1727** | 37.9 min |
+| Optuna Grid Search | 0.1911 | 0.1512 | 0.1628 | 26.1 min |
+| Optuna TPE (Bayesian) | 0.1932 | **0.1598** | 0.1685 | **16.2 min** |
+
+![Optuna comparison](images/02b_optuna_comparison.png)
+
+- **Bayesian methods won in both libraries:** both beat Random and Grid Search on the check set
+- **Optuna TPE was the most efficient:** almost the same best score as KerasTuner Bayesian in less than half the time, because it mostly chose medium and large batches (shorter tries)
+- **Grid Search started strong but stalled:** its fixed middle settings were good from the first try (0.190) but also capped it at 0.1911
+- **The grid shows that optimizer and learning rate depend on each other:** SGD scores 0.077 at learning rate 0.0001 but 0.190 at 0.01; Adam works well across the whole range
+- **Different winners, same score:** TPE's best model is much bigger (2 layers of 256 units, dropout 0.5) than KerasTuner's (1 layer of 32 units), yet both score about 0.193
+- **Final model stays KerasTuner Bayesian:** highest check score. TPE's best model did better on test, but picking it for that reason would mean choosing with the test set, so it is reported only
+
+**Why not a full grid search?** With 8 settings and 3 to 6 values each, a full grid would need thousands of runs. That is why the Optuna grid only covers the 3 settings that mattered most, and Random and Bayesian search cover all 8 in 25 tries.
 
 **Why PR-AUC as the target?** Major delays are only about 6% of incidents. A model that always says "minor" would be 94% accurate but useless; PR-AUC only rewards catching the major ones.
 
@@ -288,14 +313,17 @@ flowchart LR
 
 | Part | Time |
 |---|---|
-| Random Search, 25 tries | 22.6 min |
-| Bayesian Optimization, 25 tries | 38.6 min |
-| Whole notebook, start to finish | 73.2 min |
+| Random Search, 25 tries | 19.7 min |
+| Bayesian Optimization, 25 tries | 37.9 min |
+| Optuna Grid Search, 27 tries | 26.1 min |
+| Optuna TPE, 25 tries | 16.2 min |
+| Whole notebook, start to finish | 112.1 min |
 
 ## Conclusion & Future Work
 **Key findings**
 - Bayesian Optimization beat Random Search with the same budget: a better model, a better average try, and it got there 8 tries sooner
-- It still took longer overall (38.6 vs 22.6 min) because it chose small batches, so fewer tries does not always mean less time
+- It still took longer overall (37.9 vs 19.7 min) because it chose small batches, so fewer tries does not always mean less time
+- Optuna confirmed the result in a second library: TPE (Bayesian) matched the best score in 16.2 min, the fastest of all four methods, and its best model scored highest on test (0.1598)
 - Adam was the clear optimizer choice; SGD with momentum can match it but needs far more training rounds
 - Dropout and weight decay mattered little for this small model; early stopping and the date-based split did most of the work
 - Removing leaking columns was the most important step: without it, every score would have looked four times better than reality
@@ -305,12 +333,12 @@ flowchart LR
 - **For TTC:** treat Person on Track, Fire / Smoke, Bomb Threat and Track / Power reports as likely major from the first minute
 - **For TTC:** use the model as an early-warning ranking (which incidents to watch first), not as a yes/no decision
 - **For TTC:** record more detail for "Passenger Alarm" and "Miscellaneous" codes; these hide most of the missed major delays
-- **For tuning:** use Bayesian Optimization when each try is costly; if time matters more than the last bit of score, cap the batch size choices
+- **For tuning:** use a Bayesian method (Optuna TPE was the best value for time here); keep grid search for small checks of 2 or 3 settings
 
 **Future work**
 - Add data the model does not have yet: weather, events, ridership and maintenance schedules
 - Retrain regularly (for example monthly) to keep up with changes over time
-- Compare with Optuna samplers (Grid, Random and TPE) on the same budget, and try pruning to stop weak tries early
+- Try pruning (stopping weak tries early) and Optuna's Gaussian process sampler
 - Give SGD a longer training budget during tuning
 - Try gradient-boosted trees as another baseline
 - Calibrate the scores so they can be read as real chances
@@ -331,6 +359,6 @@ flowchart LR
 
 ## How to run
 - Open `TTC_Major_Delay_Optimization.ipynb` in Jupyter or VS Code and run all cells
-- Needs Python 3.12 with TensorFlow, Keras, KerasTuner, scikit-learn, pandas, SHAP and LIME (the first cell installs the less common ones)
-- Full run takes about 75 minutes on an NVIDIA RTX 3060 GPU, mostly for tuning (longer on a CPU)
-- Tuning results are saved in `tuning/`: a table of every try, a summary and the best models
+- Needs Python 3.12 with TensorFlow, Keras, KerasTuner, Optuna, scikit-learn, pandas, SHAP and LIME (the first cell installs the less common ones)
+- Full run takes about 2 hours on an NVIDIA RTX 3060 GPU, mostly for tuning (longer on a CPU)
+- Tuning results are saved in `tuning/`: a table of every KerasTuner and Optuna try, and a summary

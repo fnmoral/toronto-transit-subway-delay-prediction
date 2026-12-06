@@ -1,7 +1,7 @@
 {
   "Random Search": {
     "best_val_pr_auc": 0.19190692901611328,
-    "total_time_min": 22.582730293273926,
+    "total_time_min": 19.720448883374534,
     "best_hyperparameters": {
       "learning_rate": 0.008330111780465995,
       "n_layers": 1,
@@ -15,7 +15,7 @@
   },
   "Bayesian Optimization": {
     "best_val_pr_auc": 0.1935845911502838,
-    "total_time_min": 38.63238147894541,
+    "total_time_min": 37.85528785785039,
     "best_hyperparameters": {
       "learning_rate": 0.0035032827994583055,
       "n_layers": 1,
