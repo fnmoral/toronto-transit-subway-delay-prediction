@@ -1,0 +1,30 @@
+{
+  "Random Search": {
+    "best_val_pr_auc": 0.19190692901611328,
+    "total_time_min": 22.582730293273926,
+    "best_hyperparameters": {
+      "learning_rate": 0.008330111780465995,
+      "n_layers": 1,
+      "units": 128,
+      "dropout": 0.30000000000000004,
+      "l2": 5.450097223200368e-06,
+      "emb_max": 16,
+      "optimizer": "adam",
+      "batch_size": 128
+    }
+  },
+  "Bayesian Optimization": {
+    "best_val_pr_auc": 0.1935845911502838,
+    "total_time_min": 38.63238147894541,
+    "best_hyperparameters": {
+      "learning_rate": 0.0035032827994583055,
+      "n_layers": 1,
+      "units": 32,
+      "dropout": 0.0,
+      "l2": 3.0443120014460107e-05,
+      "emb_max": 16,
+      "optimizer": "adam",
+      "batch_size": 128
+    }
+  }
+}
