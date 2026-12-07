@@ -360,5 +360,8 @@ flowchart LR
 ## How to run
 - Open `TTC_Major_Delay_Optimization.ipynb` in Jupyter or VS Code and run all cells
 - Needs Python 3.12 with TensorFlow, Keras, KerasTuner, Optuna, scikit-learn, pandas, SHAP and LIME (the first cell installs the less common ones)
+- Install the exact versions we used: `pip install -r requirements.txt` (for the GPU on Linux/WSL, use `tensorflow[and-cuda]`)
+- The data in `data/` is used as is. It is only downloaded from Toronto Open Data if the folder is empty, because the 2025 file keeps changing
+- Other machines should give the same results, but the last decimals of the neural network scores can differ slightly
 - Full run takes about 2 hours on an NVIDIA RTX 3060 GPU, mostly for tuning (longer on a CPU)
 - Tuning results are saved in `tuning/`: a table of every KerasTuner and Optuna try, and a summary
