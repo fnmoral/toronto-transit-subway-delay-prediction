@@ -25,12 +25,12 @@ The notebook `TTC_Major_Delay_Optimization.ipynb` uses the same section names, s
 flowchart LR
     A[Raw delay files<br/>2023 to 2026] --> B[Clean and combine]
     B --> C[Build inputs<br/>station, cause, time,<br/>recent incidents]
-    C --> D[Split by date<br/>70% train / 15% check / 15% test]
+    C --> D[Split by date<br/>70% train / 15% validation / 15% test]
     D --> E1[KerasTuner<br/>Random Search]
     D --> E2[KerasTuner<br/>Bayesian]
     D --> E3[Optuna<br/>Grid Search]
     D --> E4[Optuna<br/>TPE]
-    E1 --> F[Best settings<br/>on check set]
+    E1 --> F[Best settings<br/>on validation set]
     E2 --> F
     E3 --> F
     E4 --> F
@@ -54,28 +54,42 @@ flowchart LR
 
 ## B. Model Application
 - **Model:** a small neural network (Keras)
-  - Station, cause and line each get an **embedding**: a short list of numbers the model learns for every value
-  - These are joined with time and recent-incident inputs, then go through 1 to 3 hidden layers
-  - Output: the chance that the incident becomes a major delay
+
+```mermaid
+flowchart LR
+    A[Inputs<br/>station · cause · line] --> B[Embeddings<br/>station 16, cause 7, line 4]
+    T[+ Time & history<br/>10 numbers] --> H
+    B --> H[Hidden layers<br/>tuned 1 to 3<br/>best: 1 layer of 32]
+    H --> R[Risk score<br/>0 to 1: major or not]
+```
+
+- **Embeddings:** each value becomes a short list of learned numbers (station 16, cause 7, line 4)
+- **Time & history:** 10 numbers: hour, day, month, rush hour, weekend, recent incidents
+- **Hidden layers:** tuned 1 to 3 layers; best: 1 layer of 32 units (2,607 learned weights)
+- **Output:** a risk score from 0 to 1 (major or not)
 - **Why this model:**
-  - Handles 75 stations and 12 causes without hundreds of extra columns
-  - Trains fast, so 50 tuning tries finish in a reasonable time
+  - Handles 75 stations and 13 causes without hundreds of extra columns
+  - Trains in about a minute, so 102 tuning tries were possible
   - Has many settings that change the result, which is the focus of this course
+- **Why small wins:**
+  - Little to learn: more size adds nothing (TPE's best model, 2 layers of 256, scored the same)
+  - Big models memorize rare delays
+  - Faster to train, easier to explain
 
 ### 1. Data Preprocessing
 | Step | What we did | Why / effect on the model |
 |---|---|---|
 | Combine files | Stacked three years of files with different layouts and column names | One clean table to work from |
 | Station names | Matched free-text locations (e.g. "DAVISVILLE BUILD UP") to the 75 real stations; 5.9% did not match and became "Other location" | Fewer, cleaner categories, so the model learns more from each |
-| Cause groups | Turned 198 delay codes into 12 plain groups plus "Other" (Person on Track, Signals, Train Equipment, ...) and tagged each as within or outside TTC control | Easier to explain, still works when TTC adds new codes |
+| Cause groups | 198 codes → 13 plain causes (12 groups plus "Other": Person on Track, Signals, Train Equipment, ...), each tagged as within or outside TTC control | Easier to explain; rare and new codes still count |
 | Recent history | Added incidents on the same line in the past hour and minutes since the last one | Captures problems piling up |
 | Time inputs | Hour, weekday and month drawn on a circle (11 pm sits next to midnight) plus rush-hour and weekend flags | Smooth inputs the model can use directly |
 | Scaling | Long gaps squashed with a log; everything already in a small range, so no extra normalization | Stable training, safe to try higher learning rates |
 | Encoding | Each category becomes one ID for the embedding layer; rare values share one "other" ID | Far fewer inputs and faster tuning |
 | No augmentation | No made-up rows | Incidents are real events; fake rows would blur the time order |
-| Leaks removed | Dropped "Min Gap" and "Bound", which are only filled in after the delay | Without this, scores look far better than real life |
-| Time split | Train 70% (oldest), check 15%, test 15% (newest) | Tests on the future, like real use |
-| Class weights | Major delays count more during training | Stops the model from always saying "minor" |
+| Leaks removed | Dropped "Min Gap" and "Bound": filled in after the delay, so they give away the answer | With "Min Gap", even logistic regression scores 0.61, four times the honest 0.15 |
+| Time split | Train 70% (oldest), validation 15%, test 15% (newest) | Tests on the future, like real use |
+| Class weights | Major delays weighted 7.28, minor 0.54 | Catches 62% of major delays, not 3% |
 
 **The data after cleaning**
 
@@ -83,13 +97,20 @@ flowchart LR
 |---|---|---|---|
 | All | 100,002 | Jan 2023 to Oct 2026 | 6.3% |
 | Train | 70,001 | Jan 2023 to Oct 2025 | 6.9% |
-| Check (validation) | 15,000 | Oct 2025 to May 2026 | 6.3% |
+| Validation | 15,000 | Oct 2025 to May 2026 | 6.3% |
 | Test | 15,001 | May 2026 to Oct 2026 | 3.9% |
 
 - About 65% of incidents cause no delay at all; only about 1 in 16 reaches 10 minutes
 - Bomb threats (55%), fire / smoke (54%) and person on track (31%) are the causes most likely to become major
 
 ![Data overview](images/01_data_overview.png)
+
+**What we see** (cause sets most of the risk before any model is trained)
+- Bomb Threat and Fire / Smoke turn major over half the time; Passenger Alarm almost never
+- Most major delays: St George, Spadina, Kennedy. Highest rate: Summerhill, Lawrence, Yorkdale
+- Early morning (about 2 to 4 am) rarely has major delays
+- Major delays per month fell in 2026, so test months differ from training
+- Recent incidents barely change the raw rate (about 6 to 7%)
 
 ### 2. Hyperparameter Optimization (Core Focus)
 **Settings tuned and search space**
@@ -105,16 +126,23 @@ flowchart LR
 | Embedding size | 4, 8, 16 | Choice | Enough detail without memorizing |
 | Optimizer | Adam, RMSProp, SGD + momentum | Choice | The three most used optimizers |
 
-- **Methods compared**, same budget of 25 tries each:
-  - **Random Search** (baseline): picks settings at random. Grid search was skipped because 8 settings would need thousands of runs
-  - **Bayesian Optimization** (advanced): learns from earlier tries and picks the most promising next one (first 5 tries random)
-- **Target score:** PR-AUC on the check set (see [5. Evaluation Metrics](#5-evaluation-metrics))
+**4 search methods**
+
+| Type | Method | How it picks | Settings covered | Library · tries |
+|---|---|---|---|---|
+| Baseline · picks without learning | Random Search | random picks | All 8 settings | KerasTuner · 25 |
+| Baseline · picks without learning | Grid Search | every combination | 3 key settings × 3 values | Optuna · 27 |
+| Bayesian · learns from past tries | Bayesian Optimization | predicts the next best try (first 5 tries random) | All 8 settings | KerasTuner · 25 |
+| Bayesian · learns from past tries | TPE | models good vs bad tries | All 8 settings | Optuna · 25 |
+
+- **Same goal for all four:** highest validation PR-AUC (how well rare major delays are caught). The test set is never used to choose (see [5. Evaluation Metrics](#5-evaluation-metrics))
+- KerasTuner Random vs Bayesian is the main comparison; Optuna Grid and TPE are a cross-check in a second library
 
 **Random Search vs Bayesian Optimization**
 
 | | Random Search | Bayesian Optimization |
 |---|---|---|
-| Best check score (PR-AUC) | 0.1919 | **0.1936** |
+| Best validation score (PR-AUC) | 0.1919 | **0.1936** |
 | Best model on test (PR-AUC) | 0.1526 | **0.1550** |
 | Average score of all 25 tries | 0.1447 | **0.1727** |
 | Tries to reach 99% of its best | 23 | **15** |
@@ -145,12 +173,13 @@ flowchart LR
 - Both methods agree on the key choices: Adam, one hidden layer, batch size 128, the largest embedding size
 - The gain is small (about 0.002), which suggests the inputs, not the settings, limit the score
 
-**Cross-check with Optuna**
+**Cross-check with Optuna: all four methods**
 - To check that the results are not tied to one tool, we repeated the search with Optuna, a second tuning library
-  - **Optuna Grid Search:** every combination of optimizer (3) x learning rate (3) x batch size (3) = 27 tries, other settings fixed at middle values
+  - **Optuna Grid Search:** every combination of optimizer (3) × learning rate (3) × batch size (3) = 27 tries, other settings fixed at middle values
   - **Optuna TPE:** a different Bayesian method, same search space and 25 tries as KerasTuner
+- **Best score** = the highest validation PR-AUC each method found. It is not the test score: the tuners only see validation data, and the test set stays hidden until the final check
 
-| Method | Best check score | Best model on test | Average try | Total time |
+| Method | Best validation score | Best model on test | Average try | Total time |
 |---|---|---|---|---|
 | KerasTuner Random Search | 0.1919 | 0.1526 | 0.1447 | 19.7 min |
 | KerasTuner Bayesian | **0.1936** | 0.1550 | **0.1727** | 37.9 min |
@@ -159,16 +188,18 @@ flowchart LR
 
 ![Optuna comparison](images/02b_optuna_comparison.png)
 
-- **Bayesian methods won in both libraries:** both beat Random and Grid Search on the check set
-- **Optuna TPE was the most efficient:** almost the same best score as KerasTuner Bayesian in less than half the time, because it mostly chose medium and large batches (shorter tries)
+- **Bayesian methods won in both libraries:** both beat Random and Grid Search on the validation set
+- **All four land near 0.19, so time is what separates them**
+- **TPE reached almost the best score in the least time:** 0.1932 in 16.2 min, less than half of KerasTuner Bayesian's time, because it mostly chose medium and large batches (shorter tries)
+- **Fewer tries ≠ less time:** KerasTuner Bayesian picked batch size 128 in 18 of 25 tries; smaller batches mean more steps per round (89 s per try vs 47 s for Random)
 - **Grid Search started strong but stalled:** its fixed middle settings were good from the first try (0.190) but also capped it at 0.1911
 - **The grid shows that optimizer and learning rate depend on each other:** SGD scores 0.077 at learning rate 0.0001 but 0.190 at 0.01; Adam works well across the whole range
 - **Different winners, same score:** TPE's best model is much bigger (2 layers of 256 units, dropout 0.5) than KerasTuner's (1 layer of 32 units), yet both score about 0.193
-- **Final model stays KerasTuner Bayesian:** highest check score. TPE's best model did better on test, but picking it for that reason would mean choosing with the test set, so it is reported only
+- **Final model stays KerasTuner Bayesian:** highest validation score. TPE's best model did better on test, but picking it for that reason would mean choosing with the test set, so it is reported only
 
 **Why not a full grid search?** With 8 settings and 3 to 6 values each, a full grid would need thousands of runs. That is why the Optuna grid only covers the 3 settings that mattered most, and Random and Bayesian search cover all 8 in 25 tries.
 
-**Why PR-AUC as the target?** Major delays are only about 6% of incidents. A model that always says "minor" would be 94% accurate but useless; PR-AUC only rewards catching the major ones.
+**Why PR-AUC as the target?** Major delays are only about 6% of incidents. A model that always says "minor" would be 94% accurate but useless; PR-AUC only rewards catching the major ones (more in [5. Evaluation Metrics](#5-evaluation-metrics)).
 
 ### 3. Optimizer & Regularization Choices
 | Setting | Value | What it does |
@@ -180,16 +211,38 @@ flowchart LR
 | Learning rate schedule | Halve the learning rate when progress stalls for 2 rounds | Big steps first, small careful steps later |
 | Early stopping | Stop after 6 rounds with no progress, keep the best round | Avoids overfitting and wasted time |
 
-**Selected optimizer: Adam**
-- Both tuners picked it, and it was the optimizer in all top 5 tries of both searches
-- It adjusts the step size for each part of the model on its own; quiet stations with few incidents still get useful updates
+**Two kinds of choices**
+- **Optimizer · pick one:** Adam, RMSProp or SGD + momentum. Only one can be used
+- **Extras added to Adam · one at a time:** dropout + weight decay and the learning rate schedule. These are not alternatives to Adam; each was tested on top of the tuned Adam model
+
+**Optimizer · pick one**
+
+| Optimizer | Best validation score | Rounds to best | What it shows |
+|---|---|---|---|
+| **Adam (chosen)** | 0.1902 | 3 | Best in 3 rounds; picked by every tuner |
+| RMSProp | 0.1766 | 8 | Lowest score |
+| SGD + momentum | 0.1927 | 30 | Needed 30 rounds, overfit the most |
+
+**Why Adam**
+- Every tuning method picked it, and it was the optimizer in all top 5 tries of both KerasTuner searches
+- It adjusts the step size for each part of the model on its own (adaptive step size); quiet stations with few incidents still get useful updates
 - It reaches its best score in about 3 rounds of training, which matters when each tuning try is limited to 20 rounds
 
-**Final model choice:** the best model from tuning (check score 0.1938) beat the same settings trained again from scratch (0.1903), so it was kept. Only the check set was used to decide; the test set was never used for any choice.
+**Extras added to Adam · one at a time**
+
+| Extra | Result | What it shows |
+|---|---|---|
+| Dropout + weight decay | 0.1887 without vs 0.1902 with | Almost no change: the model is small |
+| Learning rate schedule | Same peak; 0.1855 vs 0.1800 at the last round | Steadier later rounds |
+
+- **Takeaway:** early stopping and the date split did most of the work against overfitting
+- The tuner itself chose no dropout (0.0) and a very small L2 (0.00003) for the final model
+
+**Final model choice:** the best model from tuning (validation score 0.1938) beat the same settings trained again from scratch with the learning rate schedule (0.1903), so it was kept. Only the validation set was used to decide; the test set was never used for any choice.
 
 **Effect of each choice (one change at a time)**
 
-| Version | Best check score | Best round | Overfitting gap | What it shows |
+| Version | Best validation score | Best round | Overfitting gap | What it shows |
 |---|---|---|---|---|
 | Tuned (Adam) | 0.1902 | 3 | 0.0065 | Fast and stable |
 | Adam, default learning rate | 0.1889 | 7 | 0.0039 | Slower, very stable |
@@ -198,7 +251,7 @@ flowchart LR
 | No dropout / L2 | 0.1887 | 3 | 0.0059 | Almost no change |
 | No learning rate schedule | 0.1902 | 3 | 0.0065 | Same peak, then the score slips |
 
-*Overfitting gap = check loss minus training loss at the best round; bigger means more memorizing.*
+*Overfitting gap = validation loss minus training loss at the best round; bigger means more memorizing.*
 
 ![Optimizer and regularization](images/03_optimizer_regularization.png)
 
@@ -211,7 +264,7 @@ flowchart LR
 
 ![Learning curves](images/04_learning_curves.png)
 
-- The check score peaks early (round 3), while training loss keeps dropping: extra rounds only memorize the training data
+- The validation score peaks early (round 3), while training loss keeps dropping: extra rounds only memorize the training data
 - Early stopping goes back to the best round, so extra rounds cost time but not quality
 
 **Challenges found and how we handled them**
@@ -220,7 +273,7 @@ flowchart LR
 |---|---|---|
 | Leaking columns | With "Min Gap", even logistic regression scores 0.61, four times the honest 0.15. When direction is missing, only 0.2% of delays are major (vs 10.8%) | Removed both columns |
 | Rare major delays | Without extra weight, the model catches only 3% of major delays | Class weights: catches 62% at the same cut-off |
-| Patterns change over time | Test months have fewer major delays (3.9% vs 6.9%), so test scores are lower than check scores | Split by date so results stay honest; retraining over time is recommended |
+| Patterns change over time | Test months have fewer major delays (3.9% vs 6.9%), so test scores are lower than validation scores | Split by date so results stay honest; retraining over time is recommended |
 | Messy locations | 11% of test incidents have a rare, new or non-station location | Grouped into one "other" value |
 | Files locked during tuning | Cloud folder sync blocked the tuning tool from deleting old files | Tuning files now go to a local temporary folder and only the final results are saved in the project |
 
@@ -234,20 +287,36 @@ flowchart LR
 | F1 | Balance of precision and recall | One number for the alert cut-off actually used |
 | Accuracy | Share of all predictions that are right | Reference only: always saying "minor" already scores high |
 
+**What PR-AUC means**
+- **PR = precision-recall.** Precision: of the delays flagged as major, how many really were. Recall: of all real major delays, how many were caught
+- The model gives each incident a risk score; a cut-off turns it into an alert. A lower cut-off catches more (recall up) but raises more false alarms (precision down)
+- The PR curve plots precision against recall for every cut-off, and **PR-AUC is the area under it**: one number for all cut-offs, from 0 to 1
+- Random guessing scores the share of major delays (about 0.04 on the test months); a perfect model scores 1
+- **Not the same as F1:** F1 is one point on the curve (one cut-off). PR-AUC scores the whole curve, so it compares tuning tries fairly before any cut-off is chosen
+
 - **Baselines:** logistic regression (simple model) and an untuned neural network
-- The alert cut-off for each model is picked on the check set, then used unchanged on the test set
+- **Alert cut-off:** chosen on validation data (best F1), then kept as is on the test set
 
 ### 6. Explainability
 | Method | What it shows | Why we chose it |
 |---|---|---|
-| **SHAP** | Which inputs matter most overall, and for each incident | Works with any model, including ours; each input's share adds up exactly to the prediction; uses readable inputs (station, cause, hour) |
-| **LIME** | Why one single incident got its prediction | Quick and easy to read; a second method to check SHAP's story |
+| **SHAP** (global and local) | Global: what drives the whole model. Also explains single incidents | Works with any model, including ours; each input's share adds up exactly to the prediction; uses readable inputs (station, cause, hour) |
+| **LIME** (local) | One incident at a time: why it got its score | Quick and easy to read; an independent check on SHAP |
 
+**Why SHAP + LIME**
+- Both work with any model, including ours
+- They explain readable inputs (cause, station, hour), not internal numbers
+- They agree on what the model uses; that is not proof of what causes delays
 - **Not used:** gradient-based methods (station and cause are IDs, so gradients mean nothing), Grad-CAM (made for images), permutation importance (overall view only)
 
-**What SHAP shows across all incidents**
+**Global · SHAP · what drives the whole model** (the model leans on cause first, then station and hour)
 
 ![SHAP importance](images/07_shap_importance.png)
+
+![SHAP summary](images/08_shap_summary.png)
+
+- Each dot is one incident; right = pushes toward major. Cause has the widest spread, so it moves predictions the most, in both directions
+- Colour only means something for number inputs: later hours (pink) push toward major
 
 ![SHAP by feature](images/09_shap_by_feature.png)
 
@@ -258,25 +327,34 @@ flowchart LR
 - **Recent incidents:** none in the past hour lowers the risk; two or more raise it, so problems do pile up
 - Month, day of week and time since the last incident matter little
 
-**What LIME and SHAP show for single incidents**
+**Local · LIME, checked with SHAP · one incident at a time**
 
-| Incident | Result | Main reasons (both methods agree) |
+| Incident | Result | Main reasons (LIME and SHAP agree) |
 |---|---|---|
-| Fire / smoke at Islington, 46 min | Correctly flagged (score 0.97) | Cause alone (SHAP +0.55, LIME +0.37) |
-| Door problem at Warden, 12 min | Missed (score 0.666, cut-off 0.6664) | Cause, station and evening pushed it up; no recent incidents pulled it down. A borderline case |
+| Fire / Smoke, Islington | **Caught:** 46 min · score 0.97 | Cause alone carries it (LIME +0.37 · SHAP +0.55) |
+| Door problem, Warden | **Missed:** 12 min · score 0.666 vs cut-off 0.6664 | Cause, station and evening hour pushed it up; no recent incidents pulled it down. Just missed |
 
-| Correct major delay | Missed major delay |
+| Caught: Fire / Smoke, Islington | Missed: Door problem, Warden |
 |---|---|
 | ![LIME correct](images/10_lime_correct.png) | ![LIME missed](images/12_lime_missed.png) |
 | ![SHAP correct](images/11_shap_waterfall_correct.png) | ![SHAP missed](images/13_shap_waterfall_missed.png) |
 
+- **Caught case:** both methods point to the cause, and little else. They differ on small inputs (Islington: LIME slightly down, SHAP +0.04), which is expected: the two methods measure in different ways
+- **Missed case:** three moderate pushes, ending just under the cut-off. The order differs (LIME ranks Warden first, SHAP the cause)
+
 **What this tells us about the optimized model**
 - It relies on sensible signals (what happened, where, and when) rather than odd patterns
-- SHAP and LIME agree, so the explanations can be trusted
+- SHAP and LIME agree on the top drivers, which makes the pattern more believable. It does not prove cause and effect: both describe what the model does, not what causes a delay
+- The missed case shows how sensitive the result is to the cut-off; one example cannot prove the model has no blind spots
 - The scores rank incidents by risk; they are not true chances (class weights push all scores up: the average is 0.37 while only 6% of delays are major)
 
 ## Results & Evaluation
-**Baseline vs optimized (test set, May to Oct 2026)**
+**Tuning lifted the network above the baseline: PR-AUC 0.155**
+
+- **Test set:** 15,001 incidents (May to Oct 2026), only used for the final check
+- **Alert cut-off:** chosen on validation data, then kept as is
+
+**Baseline vs optimized (test set)**
 
 | Model | PR-AUC (main) | ROC-AUC | Recall | Precision | F1 | Accuracy |
 |---|---|---|---|---|---|---|
@@ -297,7 +375,16 @@ flowchart LR
 | Logistic regression | 154 | 437 | 652 |
 | Optimized neural network | **187** | **404** | 981 |
 
+- **Trade-off:** 981 false alarms vs 652. It catches more by flagging more (33 more major delays caught)
+- Both models still miss most major delays (404 and 437)
+
 ![Confusion matrices and curves](images/05_confusion_pr_roc.png)
+
+**What the PR curve shows (main metric)**
+- All three models are about 4× above the no-skill line (3.9% of test delays are major)
+- Precision reaches about 0.4 only for the few top-ranked delays, then falls fast
+- ROC-AUC tells the same story (0.753 vs 0.737 vs 0.734) but looks better, because minor delays are easy
+- The curves nearly overlap: tuning helps a little, the inputs limit the rest
 
 **Error analysis**
 
@@ -320,13 +407,19 @@ flowchart LR
 | Whole notebook, start to finish | 112.1 min |
 
 ## Conclusion & Future Work
-**Key findings**
-- Bayesian Optimization beat Random Search with the same budget: a better model, a better average try, and it got there 8 tries sooner
-- It still took longer overall (37.9 vs 19.7 min) because it chose small batches, so fewer tries does not always mean less time
-- Optuna confirmed the result in a second library: TPE (Bayesian) matched the best score in 16.2 min, the fastest of all four methods, and its best model scored highest on test (0.1598)
+**Bayesian search wins, but the data limits the gain**
+
+| | 01 · Optimization method | 02 · Tuning time | 03 · Data quality |
+|---|---|---|---|
+| **Finding** | **Bayesian beats random** | **Fewer tries ≠ less time** | **Clean data beat tuning** |
+| | Best score 0.1936 vs 0.1919 | Bayesian: 37.9 min vs Random 19.7 | Leaks inflated scores 4× (0.61 vs 0.15) |
+| | Average try 0.173 vs 0.145 | It chose small batches: slower tries | Tuning added only 0.007 on test (0.148 → 0.155) |
+| | Found its best 8 tries sooner | Optuna TPE: 0.1932 in just 16.2 min | Delay cause carries most of the signal |
+
+**Other findings**
+- Optuna confirmed the result in a second library: both Bayesian methods beat Random and Grid Search
 - Adam was the clear optimizer choice; SGD with momentum can match it but needs far more training rounds
-- Dropout and weight decay mattered little for this small model; early stopping and the date-based split did most of the work
-- Removing leaking columns was the most important step: without it, every score would have looked four times better than reality
+- Dropout and weight decay mattered little for this small model; early stopping and the date split did most of the work against overfitting
 - The cause of an incident is by far the strongest warning sign, followed by station and time of day
 
 **Recommendations**
@@ -335,16 +428,30 @@ flowchart LR
 - **For TTC:** record more detail for "Passenger Alarm" and "Miscellaneous" codes; these hide most of the missed major delays
 - **For tuning:** use a Bayesian method (Optuna TPE was the best value for time here); keep grid search for small checks of 2 or 3 settings
 
-**Future work**
-- Add data the model does not have yet: weather, events, ridership and maintenance schedules
-- Retrain regularly (for example monthly) to keep up with changes over time
-- Try pruning (stopping weak tries early) and Optuna's Gaussian process sampler
+**Limitations**
+- **The gain is small:** test PR-AUC 0.1550 for the optimized network vs 0.1519 for logistic regression
+- **One seed only:** every model was trained once with seed 42, with no confidence intervals. Differences in the third or fourth decimal (for example 0.1936 vs 0.1932) may not be real
+- **Grid Search is not a like-for-like match:** it covers only 3 of the 8 settings, so it shows how settings interact rather than which method is most efficient
+- **Patterns change over time:** the test months have fewer major delays (3.9% vs 6.9% in training)
+- **Messy locations:** 11% of test incidents have a rare, new or non-station location, so the model knows little about them
+- **Missing inputs:** no weather, events, ridership or maintenance data
+- **Scores are risk rankings, not true chances:** class weights raise all scores
+
+**Future work (next)**
+- **Weather & event data:** add weather, events, ridership and maintenance schedules
+- **Monthly retraining:** keep up with changes over time
+- **Several random seeds:** re-run the best settings with several seeds and report the average with a confidence interval
+- **Prune weak tries early:** try pruning and Optuna's Gaussian process sampler
+- **Calibrated risk scores:** so the scores can be read as real chances
+- Compare TPE and Gaussian process search with the same time budget, not the same number of tries
+- Set the alert cut-off with TTC, based on the cost of a missed major delay against a false alarm
 - Give SGD a longer training budget during tuning
 - Try gradient-boosted trees as another baseline
-- Calibrate the scores so they can be read as real chances
 
 ## References
 - City of Toronto. (2026). *TTC Subway Delay Data* [Data set]. Toronto Open Data. https://open.toronto.ca/dataset/ttc-subway-delay-data/
+- Akiba, T., Sano, S., Yanase, T., Ohta, T., & Koyama, M. (2019). Optuna: A next-generation hyperparameter optimization framework. *Proceedings of the 25th ACM SIGKDD Conference*, 2623–2631.
+- Bergstra, J., Bardenet, R., Bengio, Y., & Kégl, B. (2011). Algorithms for hyper-parameter optimization. *Advances in Neural Information Processing Systems, 24*.
 - Bergstra, J., & Bengio, Y. (2012). Random search for hyper-parameter optimization. *Journal of Machine Learning Research, 13*, 281–305.
 - Snoek, J., Larochelle, H., & Adams, R. P. (2012). Practical Bayesian optimization of machine learning algorithms. *Advances in Neural Information Processing Systems, 25*.
 - O'Malley, T., Bursztein, E., Long, J., Chollet, F., Jin, H., Invernizzi, L., et al. (2019). *KerasTuner*. https://github.com/keras-team/keras-tuner
