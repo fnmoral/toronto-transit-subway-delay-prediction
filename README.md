@@ -77,19 +77,69 @@ flowchart LR
   - Faster to train, easier to explain
 
 ### 1. Data Preprocessing
+
+```mermaid
+flowchart LR
+    A[Raw files<br/>100,098 rows] --> B[Clean<br/>100,002 rows]
+    B --> C[Label<br/>major = 10+ min]
+    C --> D[Sort by time<br/>add history features]
+    D --> E[Split by time<br/>70 / 15 / 15]
+    E --> F[Encode<br/>using train only]
+    F --> G[Model inputs]
+```
+
 | Step | What we did | Why / effect on the model |
 |---|---|---|
 | Combine files | Stacked three years of files with different layouts and column names | One clean table to work from |
+| Clean rows | Fixed date and time formats, dropped rows missing date, time, delay, station or code, kept 2023 onward, removed duplicates (100,098 → 100,002 rows) | Every row has what the model needs |
+| Target | Major = delay of 10 minutes or more (6.3% of incidents) | One clear yes/no question |
 | Station names | Matched free-text locations (e.g. "DAVISVILLE BUILD UP") to the 75 real stations; 5.9% did not match and became "Other location" | Fewer, cleaner categories, so the model learns more from each |
 | Cause groups | 198 codes → 13 plain causes (12 groups plus "Other": Person on Track, Signals, Train Equipment, ...), each tagged as within or outside TTC control | Easier to explain; rare and new codes still count |
-| Recent history | Added incidents on the same line in the past hour and minutes since the last one | Captures problems piling up |
+| Recent history | Sorted all incidents by time, then for each line added: incidents in the past 60 minutes, and minutes since the last one (capped at 1 day) | Captures problems piling up; uses only the past, so nothing leaks from the future |
 | Time inputs | Hour, weekday and month drawn on a circle (11 pm sits next to midnight) plus rush-hour and weekend flags | Smooth inputs the model can use directly |
 | Scaling | Long gaps squashed with a log; everything already in a small range, so no extra normalization | Stable training, safe to try higher learning rates |
-| Encoding | Each category becomes one ID for the embedding layer; rare values share one "other" ID | Far fewer inputs and faster tuning |
+| Encoding | Each category becomes one ID for the embedding layer; values seen fewer than 20 times in training, or never seen, share one "other" ID. The ID lists come from the training set only | Far fewer inputs and faster tuning; validation and test stay unseen |
 | No augmentation | No made-up rows | Incidents are real events; fake rows would blur the time order |
 | Leaks removed | Dropped "Min Gap" and "Bound": filled in after the delay, so they give away the answer | With "Min Gap", even logistic regression scores 0.61, four times the honest 0.15 |
-| Time split | Train 70% (oldest), validation 15%, test 15% (newest) | Tests on the future, like real use |
+| Time split | Train 70% (oldest), validation 15%, test 15% (newest), no shuffling; one split, not rolling folds | Tests on the future, like real use |
 | Class weights | Major delays weighted 7.28, minor 0.54 | Catches 62% of major delays, not 3% |
+
+**Before and after: the same 5 incidents (1 Jan 2025, all in the training set)**
+
+*Before: raw file*
+
+| Date | Time | Station | Code | MinDelay | MinGap | Bound | Line |
+|---|---|---|---|---|---|---|---|
+| 2025-01-01 | 02:10 | BATHURST STATION | MUSAN | 5 | 9 | E | BD |
+| 2025-01-01 | 02:30 | DUNDAS STATION | MUIRS | 0 | 0 | (blank) | YU |
+| 2025-01-01 | 02:32 | BROADVIEW STATION | PUMST | 0 | 0 | E | BD |
+| 2025-01-01 | 02:58 | KEELE STATION | EUSC | 0 | 0 | W | BD |
+| 2025-01-01 | 02:58 | COXWELL STATION | SUAE | 0 | 0 | (blank) | BD |
+
+*After cleaning: readable, with history added* (`MinGap` and `Bound` are not used as features)
+
+| Station | Line | Code meaning | Cause group | Control | Hour | Day | Month | Incidents past hour | Min since last | Major |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Bathurst | Line 2 | Unsanitary vehicle | Train Equipment | Within TTC | 2 | Wed | 1 | 2 | 18 | 0 |
+| Dundas | Line 1 | Injured/ill customer, aid refused | Medical Emergency | Outside TTC | 2 | Wed | 1 | 1 | 52 | 0 |
+| Broadview | Line 2 | Stairway incident | Medical Emergency | Outside TTC | 2 | Wed | 1 | 3 | 22 | 0 |
+| Keele | Line 2 | Speed control equipment | Train Equipment | Within TTC | 2 | Wed | 1 | 2 | 26 | 0 |
+| Coxwell | Line 2 | Assault, employee involved | Security / Disorder | Outside TTC | 2 | Wed | 1 | 3 | 0 | 0 |
+
+*Model inputs: category IDs for the embeddings plus 10 numbers*
+
+| Station ID | Cause ID | Line ID | Hour sin, cos | Day sin, cos | Month sin, cos | Rush | Weekend | log recent | log since |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 12 | 3 | 0.500, 0.866 | 0.975, −0.223 | 0.500, 0.866 | 0 | 0 | 1.099 | 2.944 |
+| 17 | 4 | 1 | 0.500, 0.866 | 0.975, −0.223 | 0.500, 0.866 | 0 | 0 | 0.693 | 3.970 |
+| 6 | 4 | 3 | 0.500, 0.866 | 0.975, −0.223 | 0.500, 0.866 | 0 | 0 | 1.386 | 3.135 |
+| 31 | 12 | 3 | 0.500, 0.866 | 0.975, −0.223 | 0.500, 0.866 | 0 | 0 | 1.099 | 3.296 |
+| 11 | 9 | 3 | 0.500, 0.866 | 0.975, −0.223 | 0.500, 0.866 | 0 | 0 | 1.386 | 0.000 |
+
+- "BATHURST STATION" and "BD" become "Bathurst" and "Line 2"; codes like "MUSAN" become a plain cause group
+- **Cyclic time:** hour, day and month are placed on a circle (angle = 2π × value ÷ 24, 7 or 12) and given as sine and cosine. Hour 2 = 30° → (0.500, 0.866); Wednesday = 103° → (0.975, −0.223). Hour 23 (−0.26, 0.97) sits next to hour 0 (0, 1), and December next to January. Two numbers are needed: sine alone gives 1 am and 11 am the same value
+- Coxwell shows 0 minutes since the last incident because Keele was reported in the same minute on the same line
+- None of these 5 reached 10 minutes, so all are labelled 0 (not major)
 
 **The data after cleaning**
 
